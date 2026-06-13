@@ -37,7 +37,14 @@ console = Console()
 )
 @click.option(
     '--api-key',
-    help='Gemini API key (overrides GEMINI_API_KEY environment variable).'
+    help='API key for the selected image generation provider.'
+)
+@click.option(
+    '--provider',
+    default='auto',
+    show_default=True,
+    type=click.Choice(['auto', 'gemini', 'openai', 'stability'], case_sensitive=False),
+    help='AI image generation provider. "auto" detects key from environment.'
 )
 @click.option(
     '--parallel-jobs', '-j',
@@ -75,6 +82,7 @@ def cli(
     output_dir: str,
     ffmpeg_path: str,
     api_key: str,
+    provider: str,
     parallel_jobs: int,
     style_prefix: str,
     style_suffix: str,
@@ -129,12 +137,12 @@ def cli(
 
     # 4. Initialize Image Generator
     try:
-        generator = ImageGenerator(api_key=api_key)
+        generator = ImageGenerator(provider=provider, api_key=api_key)
     except ValueError as e:
         console.print(
             f"[bold red]Error:[/bold red] {e}\n"
-            "Please add [bold]GEMINI_API_KEY=your_key[/bold] to a [bold].env[/bold] file in the current directory "
-            "or pass it via [bold]--api-key[/bold].",
+            "Please configure the appropriate API key (GEMINI_API_KEY, OPENAI_API_KEY, or STABILITY_API_KEY) "
+            "in your [bold].env[/bold] file or pass it via [bold]--api-key[/bold].",
             style="red"
         )
         sys.exit(1)

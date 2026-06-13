@@ -98,8 +98,8 @@ def clean_filename_to_prompt(filename: str) -> str:
     # Clean up double/multiple spaces
     name = re.sub(r'\s+', ' ', name).strip()
     
-    # If the name ends up empty, return a default generic term
-    if not name:
+    # If the name ends up empty or just "mp3", return a default generic term
+    if not name or name.lower() == "mp3":
         return "abstract music visualization"
         
     return name
