@@ -1,0 +1,19 @@
+# API Key and local configurations
+.env
+
+# Python Virtual Environment
+.venv/
+
+# Python caching and compiled files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Packaging and distribution build files
+build/
+dist/
+*.egg-info/
+
+# Local testing temp files
+test_temp/
