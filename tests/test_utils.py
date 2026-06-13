@@ -1,12 +1,13 @@
 import os
 import sys
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 # Add project root to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from music_to_video.utils import clean_filename_to_prompt, find_ffmpeg
+
 
 class TestUtils(unittest.TestCase):
     def test_clean_filename_to_prompt(self):
@@ -37,7 +38,9 @@ class TestUtils(unittest.TestCase):
     def test_find_ffmpeg_in_system_path(self, mock_which):
         # Setup which to return path when searching 'ffmpeg'
         with patch.dict(os.environ, {}, clear=True):
-            mock_which.side_effect = lambda cmd: "usr/bin/ffmpeg" if cmd == "ffmpeg" else None
+            mock_which.side_effect = lambda cmd: (
+                "usr/bin/ffmpeg" if cmd == "ffmpeg" else None
+            )
             path = find_ffmpeg()
             self.assertEqual(path, os.path.abspath("usr/bin/ffmpeg"))
 
@@ -46,6 +49,6 @@ class TestUtils(unittest.TestCase):
     def test_find_ffmpeg_custom_path(self, mock_exists, mock_which):
         mock_which.return_value = None
         mock_exists.return_value = True
-        
+
         path = find_ffmpeg("my/custom/ffmpeg.exe")
         self.assertEqual(path, os.path.abspath("my/custom/ffmpeg.exe"))
