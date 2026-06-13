@@ -17,3 +17,5 @@ dist/
 
 # Local testing temp files
 test_temp/
+.coverage
+.pytest_cache/
