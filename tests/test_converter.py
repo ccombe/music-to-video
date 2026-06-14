@@ -31,7 +31,6 @@ class TestConverter(unittest.TestCase):
         mock_img.resize.return_value = mock_resized
         mock_image_open.return_value.__enter__.return_value = mock_img
 
-
         resize_to_1080p("dummy.jpg")
         mock_img.resize.assert_called_once()
         mock_resized.save.assert_called_once_with("dummy.jpg", "JPEG", quality=95)

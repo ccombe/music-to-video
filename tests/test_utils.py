@@ -20,6 +20,9 @@ class TestUtils(unittest.TestCase):
             ("12345_Untitled.mp3", "Untitled"),
             ("   [Tag] Clean Track.mp3", "Clean Track"),
             (".mp3", "abstract music visualization"),
+            ("2026-06-Back on the saddle.mp3", "Back on the saddle"),
+            ("2026_06_14_01_Back on the saddle.mp3", "Back on the saddle"),
+            ("12 - 2026-06 - Back on the saddle.mp3", "Back on the saddle"),
         ]
         for filename, expected in test_cases:
             with self.subTest(filename=filename):

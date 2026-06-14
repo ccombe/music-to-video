@@ -107,8 +107,21 @@ def clean_filename_to_prompt(filename: str) -> str:
     name = re.sub(r"\[[^\]]*\]", "", name)
     name = re.sub(r"\([^\)]*\)", "", name)
 
-    # Remove leading track numbers (e.g. "01 - Title", "01. Title", "10_Title")
-    name = re.sub(r"^\d+[\s\.\-_]*", "", name)
+    # Strip any combination of leading dates (YYYY-MM-DD/YYYY-MM) and track numbers at the beginning
+    while True:
+        # Match leading date e.g. YYYY-MM-DD or YYYY-MM
+        new_name = re.sub(r"^\d{4}[\-_]\d{2}([\-_]\d{2})?[\s\.\-_]*", "", name)
+        if new_name != name:
+            name = new_name
+            continue
+
+        # Match leading track numbers or individual numbers
+        new_name = re.sub(r"^\d+[\s\.\-_]*", "", name)
+        if new_name != name:
+            name = new_name
+            continue
+
+        break
 
     # Replace underscores, dashes, dots, and other separators with spaces
     name = re.sub(r"[\-_.]", " ", name)
