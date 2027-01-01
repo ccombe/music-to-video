@@ -1,0 +1,78 @@
+// Unit tests for CLI parsing and end-to-end orchestration.
+
+priv layer MockResizerCli: ImageResizer {
+    fn ensure_1080p(_image_path: str) fails { AppError } {
+        ()
+    }
+}
+
+priv layer MockFfmpegCli: FfmpegRunner {
+    fn run(_ffmpeg_path: str, args: Vec<str>) -> ExecResult fails { AppError } {
+        assert(args.len() >= 10)
+        ExecResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+}
+
+test "parse_args parses required and optional flags" {
+    let opts = parse_args([
+        "-i", "./songs",
+        "-o", "./videos",
+        "--provider", "OpenAI",
+        "-j", "8",
+        "--style-prefix", "Retro ",
+        "--no-keep-images",
+        "--skip-existing=false",
+    ])?
+    assert(opts.input_dir == "./songs")
+    assert(opts.output_dir == "./videos")
+    assert(opts.provider == "openai")
+    assert(opts.parallel_jobs == 8)
+    assert(opts.style_prefix == .Some("Retro "))
+    assert(!opts.keep_images)
+    assert(!opts.skip_existing)
+}
+
+test "parse_args rejects invalid parallel jobs and missing required dirs" {
+    assert((try parse_args(["-i", "in", "-o", "out", "-j", "17"])).is_err())
+    assert((try parse_args(["-i", "in", "-o", "out", "-j", "0"])).is_err())
+    assert((try parse_args(["-i", "in"])).is_err())
+    assert((try parse_args(["-o", "out"])).is_err())
+    assert((try parse_args(["-i", "in", "-o", "out", "--provider", "bad"])).is_err())
+}
+
+test "run_cli converts MP3 files end-to-end with mocked services" {
+    let b64 = std.enc.base64_str(std.bytes.of_str("FAKEJPEG"), .Standard)
+    let ok_json = r#"{"predictions":[{"bytesBase64Encoded":""#
+    ok_json.push(b64)
+    ok_json.push(r#""}]}"#)
+    let env = std.sys.EnvMap.from([
+        ("GEMINI_API_KEY", "test_key"),
+        ("PATH", "/usr/bin"),
+    ]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let stub = http.ClientStubConfig.empty()
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        std.tasks.Tasks.Deterministic,
+        http.Client.Stub(move stub),
+        MockResizerCli,
+        MockFfmpegCli,
+    } {
+        http.ClientStubCtrl.on_post("/v1beta/models/imagen-4.0-generate-001:predict", 200, ok_json)
+        std.sys.Fs.make_dir_all("/usr/bin") ?? ()
+        std.sys.Fs.write("/usr/bin/ffmpeg", []) ?? ()
+        std.sys.Fs.make_dir_all("/in") ?? ()
+        std.sys.Fs.write("/in/01 - Dawn.mp3", std.bytes.of_str("MP3")) ?? ()
+        std.sys.Fs.write("/in/02 - Dusk.mp3", std.bytes.of_str("MP3")) ?? ()
+        std.sys.Fs.make_dir_all("/out") ?? ()
+        std.sys.Fs.write("/out/02 - Dusk.mp4", std.bytes.of_str("EXISTING")) ?? ()
+
+        let code = run_cli(["-i", "/in", "-o", "/out", "--no-keep-images"])
+        assert(code == 0)
+        assert(http.ClientStubCtrl.request_count() == 1)
+        assert(!(std.sys.Fs.exists("/out/generated_images/01 - Dawn.jpg") ?? false))
+    }
+}

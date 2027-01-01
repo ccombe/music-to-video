@@ -1,0 +1,108 @@
+// Unit tests for image_gen module (mirrors tests/test_image_gen.py).
+
+test "resolve_image_config fails when no API keys are present" {
+    let env = std.sys.EnvMap.empty()
+    let dotenv: Map<str, str> = Map.new()
+    provide { std.sys.Env.Fixed(move env) } {
+        let res = try resolve_image_config("auto", .None, dotenv)
+        assert(res.is_err())
+    }
+}
+
+test "resolve_image_config detects GEMINI_API_KEY from env" {
+    let env = std.sys.EnvMap.from([("GEMINI_API_KEY", "test_key")]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let dotenv: Map<str, str> = Map.new()
+    provide { std.sys.Env.Fixed(move env) } {
+        let cfg = resolve_image_config("auto", .None, dotenv)?
+        assert(cfg.provider == .Gemini)
+        assert(cfg.api_key == "test_key")
+    }
+}
+
+test "resolve_image_config falls back to openai and stability keys" {
+    let env = std.sys.EnvMap.empty()
+    let dotenv: Map<str, str> = Map.new()
+    dotenv.insert("OPENAI_API_KEY", "oai_key")
+    provide { std.sys.Env.Fixed(move env) } {
+        let cfg = resolve_image_config("auto", .None, dotenv)?
+        assert(cfg.provider == .OpenAi)
+        assert(cfg.api_key == "oai_key")
+    }
+}
+
+test "resolve_image_config rejects unknown provider" {
+    let env = std.sys.EnvMap.empty()
+    let dotenv: Map<str, str> = Map.new()
+    provide { std.sys.Env.Fixed(move env) } {
+        let res = try resolve_image_config("midjourney", .Some("k"), dotenv)
+        assert(res.is_err())
+    }
+}
+
+test "generate_cover_image succeeds with Gemini stub" {
+    let b64 = std.enc.base64_str(std.bytes.of_str("FAKEJPEG"), .Standard)
+    let ok_json = r#"{"predictions":[{"bytesBase64Encoded":""#
+    ok_json.push(b64)
+    ok_json.push(r#""}]}"#)
+    let stub = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(move stub) } {
+        http.ClientStubCtrl.on_post("/v1beta/models/imagen-4.0-generate-001:predict", 200, ok_json)
+        std.sys.Fs.make_dir_all("/out") ?? ()
+        let cfg = ImageGenConfig { provider: .Gemini, api_key: "test_key" }
+        let path = generate_cover_image(cfg, "Test Song", "/out/test_cover.jpg", .Some("Prefix "), .Some(" Suffix"))?
+        assert(path == "/out/test_cover.jpg")
+        assert(http.ClientStubCtrl.request_count() == 1)
+        let saved = std.sys.Fs.read("/out/test_cover.jpg") ?? []
+        assert(saved == std.bytes.of_str("FAKEJPEG"))
+    }
+}
+
+test "generate_cover_image retries on Gemini 429 rate limit" {
+    let stub = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(move stub) } {
+        http.ClientStubCtrl.on_post("/v1beta/models/imagen-4.0-generate-001:predict", 429, r#"{"error":"rate limit"}"#)
+        std.sys.Fs.make_dir_all("/out") ?? ()
+        let cfg = ImageGenConfig { provider: .Gemini, api_key: "test_key" }
+        let res = try generate_cover_image(cfg, "Test Song", "/out/retry.jpg", .None, .None)
+        assert(res.is_err())
+        assert(http.ClientStubCtrl.request_count() == 5)
+        let p = build_prompt("Test Song", .None, .None)
+        assert(p.contains("Test Song"))
+        assert(p.contains("16:9 aspect ratio"))
+    }
+}
+
+test "generate_cover_image succeeds with OpenAI b64_json stub" {
+    let b64 = std.enc.base64_str(std.bytes.of_str("OPENAIJPG"), .Standard)
+    let ok_json = r#"{"data":[{"b64_json":""#
+    ok_json.push(b64)
+    ok_json.push(r#""}]}"#)
+    let stub = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(move stub) } {
+        http.ClientStubCtrl.on_post("/v1/images/generations", 200, ok_json)
+        std.sys.Fs.make_dir_all("/out") ?? ()
+        let cfg = ImageGenConfig { provider: .OpenAi, api_key: "oai_key" }
+        let path = generate_cover_image(cfg, "Moonlight", "/out/oai.jpg", .None, .None)?
+        assert(path == "/out/oai.jpg")
+        let saved = std.sys.Fs.read("/out/oai.jpg") ?? []
+        assert(saved == std.bytes.of_str("OPENAIJPG"))
+    }
+}
+
+test "generate_cover_image succeeds with Stability AI stub" {
+    let stub = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(move stub) } {
+        http.ClientStubCtrl.on_bytes(
+            .Post,
+            http.StubMatch.Exact { path: "/v2beta/stable-image/generate/sd3" },
+            200,
+            std.bytes.of_str("STABJPG"),
+        )
+        std.sys.Fs.make_dir_all("/out") ?? ()
+        let cfg = ImageGenConfig { provider: .Stability, api_key: "stab_key" }
+        let path = generate_cover_image(cfg, "Neon Sky", "/out/stab.jpg", .None, .None)?
+        assert(path == "/out/stab.jpg")
+        let saved = std.sys.Fs.read("/out/stab.jpg") ?? []
+        assert(saved == std.bytes.of_str("STABJPG"))
+    }
+}

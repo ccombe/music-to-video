@@ -1,0 +1,96 @@
+// Unit tests for converter module (mirrors tests/test_converter.py).
+
+priv layer NoopResizer: ImageResizer {
+    fn ensure_1080p(_image_path: str) fails { AppError } {
+        ()
+    }
+}
+
+priv layer OkFfmpeg: FfmpegRunner {
+    fn run(_ffmpeg_path: str, args: Vec<str>) -> ExecResult fails { AppError } {
+        assert(args.contains("-c:a"))
+        assert(args.contains("copy"))
+        assert(args.contains("-c:v"))
+        assert(args.contains("libx264"))
+        assert(args.contains("stillimage"))
+        assert(args.contains("yuv420p"))
+        ExecResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+}
+
+priv layer FailingFfmpeg: FfmpegRunner {
+    fn run(_ffmpeg_path: str, _args: Vec<str>) -> ExecResult fails { AppError } {
+        ExecResult { exit_code: 1, stdout: "", stderr: "FFmpeg encoding error description" }
+    }
+}
+
+// Helper: creates a valid encoded JPEG of the requested dimensions using Blood's `image` package.
+priv fn make_test_jpeg(w: u32, h: u32) -> Vec<u8> fails { AppError } {
+    let px_count = (w.to_u64() * h.to_u64()) * 4
+    let pixels = Vec.filled(px_count, 128u8)
+    let img = image.Image { w: w, h: h, pixels: pixels }
+    image.jpeg_encode(img, 80) catch {
+        _ => { fail app_error("failed to encode test JPEG") }
+    }
+}
+
+test "resize_to_1080p skips re-encoding when already 1920x1080" {
+    let orig = make_test_jpeg(1920, 1080)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cover.jpg", orig) ?? ()
+        resize_to_1080p("/cover.jpg")?
+        let after = std.sys.Fs.read("/cover.jpg") ?? []
+        assert(after == orig)
+    }
+}
+
+test "resize_to_1080p resizes non-1080p JPEG to 1920x1080" {
+    let orig = make_test_jpeg(320, 180)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cover.jpg", orig) ?? ()
+        resize_to_1080p("/cover.jpg")?
+        let after = std.sys.Fs.read("/cover.jpg") ?? []
+        let decoded = image.decode(after, image.Caps { max_pixels: DEFAULT_IMAGE_MAX_PIXELS }) catch {
+            _ => { fail app_error("resized output should decode as valid JPEG") }
+        }
+        assert(decoded.w == 1920)
+        assert(decoded.h == 1080)
+    }
+}
+
+test "convert_single_track succeeds and uses lossless audio copy" {
+    let task = ConversionTask { audio_path: "/song.mp3", image_path: "/cover.jpg", output_path: "/out.mp4" }
+    provide { NoopResizer, OkFfmpeg } {
+        let res = convert_single_track("ffmpeg", task)
+        assert(res.success)
+        assert(res.output == "/out.mp4")
+        assert(res.audio == "/song.mp3")
+    }
+}
+
+test "convert_single_track reports FFmpeg failure" {
+    let task = ConversionTask { audio_path: "/song.mp3", image_path: "/cover.jpg", output_path: "/out.mp4" }
+    provide { NoopResizer, FailingFfmpeg } {
+        let res = convert_single_track("ffmpeg", task)
+        assert(!res.success)
+        assert(res.error.contains("FFmpeg error"))
+        assert(res.error.contains("FFmpeg encoding error description"))
+    }
+}
+
+test "convert_tracks_in_parallel converts all tasks and invokes callback" {
+    let tasks: Vec<ConversionTask> = [
+        ConversionTask { audio_path: "/a1.mp3", image_path: "/i1.jpg", output_path: "/o1.mp4" },
+        ConversionTask { audio_path: "/a2.mp3", image_path: "/i2.jpg", output_path: "/o2.mp4" },
+    ]
+    provide { std.tasks.Tasks.Deterministic, NoopResizer, OkFfmpeg } {
+        let calls: u64 = 0
+        let results = convert_tracks_in_parallel("ffmpeg", tasks, 2) { _res =>
+            calls += 1
+        }
+        assert(results.len() == 2)
+        assert(calls == 2)
+        assert(results[0].success)
+        assert(results[1].success)
+    }
+}

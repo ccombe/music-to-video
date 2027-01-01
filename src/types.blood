@@ -1,0 +1,80 @@
+// Domain types, errors, and constants for music_to_video.
+
+pub const VERSION: str = "0.1.0"
+pub const TARGET_WIDTH: u32 = 1920
+pub const TARGET_HEIGHT: u32 = 1080
+pub const JPEG_QUALITY: u32 = 95
+pub const DEFAULT_PARALLEL_JOBS: u64 = 4
+pub const MIN_PARALLEL_JOBS: u64 = 1
+pub const MAX_PARALLEL_JOBS: u64 = 16
+pub const DEFAULT_STYLE_PREFIX: str = "High-quality professional digital art, album cover style. "
+pub const DEFAULT_STYLE_SUFFIX: str = ", cinematic lighting, vivid colors, highly detailed, 16:9 aspect ratio."
+pub const FALLBACK_PROMPT: str = "abstract music visualization"
+pub const DEFAULT_IMAGE_MAX_PIXELS: u64 = 64000000
+
+/// Supported AI image generation providers.
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    Gemini
+    OpenAi
+    Stability
+}
+
+pub fn Provider.name(p: Provider) -> str {
+    match p {
+        .Gemini => "gemini"
+        .OpenAi => "openai"
+        .Stability => "stability"
+    }
+}
+
+/// Configuration for generating album cover art via an AI provider.
+@derive(Eq, Show)
+pub struct ImageGenConfig {
+    pub provider: Provider
+    pub api_key: str
+}
+
+/// One FFmpeg conversion task mapping an MP3 and JPEG cover to an MP4 output.
+@derive(Eq, Show)
+pub struct ConversionTask {
+    pub audio_path: str
+    pub image_path: str
+    pub output_path: str
+}
+
+/// Outcome of converting a single track to MP4.
+@derive(Eq, Show)
+pub struct ConversionResult {
+    pub audio: str
+    pub success: bool
+    pub output: str
+    pub error: str
+}
+
+/// Parsed CLI options.
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub input_dir: str
+    pub output_dir: str
+    pub ffmpeg_path: Option<str>
+    pub api_key: Option<str>
+    pub provider: str
+    pub parallel_jobs: u64
+    pub style_prefix: Option<str>
+    pub style_suffix: Option<str>
+    pub skip_existing: bool
+    pub keep_images: bool
+    pub show_help: bool
+    pub show_version: bool
+}
+
+/// Typed application error returned by core operations.
+@derive(Eq, Show)
+pub struct AppError {
+    pub message: str
+}
+
+pub fn app_error(message: str) -> AppError {
+    AppError { message: message.clone() }
+}

@@ -1,21 +1,10 @@
 # API Key and local configurations
 .env
 
-# Python Virtual Environment
-.venv/
-
-# Python caching and compiled files
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-
-# Packaging and distribution build files
-build/
+# Blood build outputs
 dist/
-*.egg-info/
+build/
+.blood/
 
 # Local testing temp files
 test_temp/
-.coverage
-.pytest_cache/

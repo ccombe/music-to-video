@@ -1,0 +1,368 @@
+// AI cover image generation via Gemini Imagen 4.0, OpenAI DALL-E 3, and Stability AI SD3.
+
+priv const GEMINI_ENDPOINT: str = "https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict"
+priv const OPENAI_ENDPOINT: str = "https://api.openai.com/v1/images/generations"
+priv const STABILITY_ENDPOINT: str = "https://api.stability.ai/v2beta/stable-image/generate/sd3"
+priv const MULTIPART_BOUNDARY: str = "----MusicToVideoBoundary7MA4YWxkTrZu0gW"
+
+/// Resolves image generation provider and API key from CLI args, environment, and `.env`.
+/// Auto-detection order matches Python: explicit key -> GEMINI_API_KEY -> OPENAI_API_KEY -> STABILITY_API_KEY.
+pub fn resolve_image_config(
+    provider_arg: str,
+    api_key_arg: Option<str>,
+    dotenv: Map<str, str>,
+) -> ImageGenConfig needs { std.sys.Env } fails { AppError } {
+    let normalized = std.text.ascii_lower_str(provider_arg.trim())
+    let gemini_key = get_setting("GEMINI_API_KEY", dotenv)
+    let openai_key = get_setting("OPENAI_API_KEY", dotenv)
+    let stability_key = get_setting("STABILITY_API_KEY", dotenv)
+
+    let explicit_key: Option<str> = if (api_key_arg is .Some(k)) {
+        if (!k.trim().is_empty()) {
+            .Some(k.trim().clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    if (normalized.is_empty() || normalized == "auto") {
+        if (explicit_key is .Some(k)) {
+            return ImageGenConfig { provider: .Gemini, api_key: k }
+        }
+        if (gemini_key is .Some(k)) {
+            return ImageGenConfig { provider: .Gemini, api_key: k }
+        }
+        if (openai_key is .Some(k)) {
+            return ImageGenConfig { provider: .OpenAi, api_key: k }
+        }
+        if (stability_key is .Some(k)) {
+            return ImageGenConfig { provider: .Stability, api_key: k }
+        }
+        fail app_error("No API keys found in the environment. Please set at least one of: GEMINI_API_KEY, OPENAI_API_KEY, or STABILITY_API_KEY in your .env file.")
+    }
+
+    let provider = match normalized {
+        "gemini" => Provider.Gemini
+        "openai" => Provider.OpenAi
+        "stability" => Provider.Stability
+        _ => {
+            fail app_error("Unsupported provider: '$provider_arg'. Expected auto, gemini, openai, or stability.")
+        }
+    }
+
+    let key = match explicit_key {
+        .Some(k) => k
+        .None => match provider {
+            .Gemini => gemini_key ?? ""
+            .OpenAi => openai_key ?? ""
+            .Stability => stability_key ?? ""
+        }
+    }
+    if (key.is_empty()) {
+        fail app_error("API key for provider '${provider.name()}' is missing. Please configure it in your .env file or pass it explicitly.")
+    }
+    ImageGenConfig { provider: provider, api_key: key }
+}
+
+/// Builds the full image generation prompt with optional custom prefix and suffix.
+pub fn build_prompt(
+    track_name: str,
+    style_prefix: Option<str>,
+    style_suffix: Option<str>,
+) -> str {
+    let prefix = style_prefix ?? DEFAULT_STYLE_PREFIX
+    let suffix = style_suffix ?? DEFAULT_STYLE_SUFFIX
+    "$prefix$track_name$suffix"
+}
+
+// Encodes the Gemini Imagen 4.0 predict JSON request body.
+pub fn build_gemini_body(prompt: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"instances":[{"prompt":"#)
+    std.json.push_str(mut out, prompt)
+    out.push_str(r#"}],"parameters":{"sampleCount":1,"aspectRatio":"16:9","outputOptions":{"mimeType":"image/jpeg"}}}"#)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
+}
+
+// Encodes the OpenAI DALL-E 3 JSON request body.
+pub fn build_openai_body(prompt: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"model":"dall-e-3","prompt":"#)
+    std.json.push_str(mut out, prompt)
+    out.push_str(r#","size":"1792x1024","quality":"standard","n":1,"response_format":"b64_json"}"#)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
+}
+
+// Builds a multipart/form-data body for Stability AI SD3.
+priv fn build_stability_body(prompt: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("--$MULTIPART_BOUNDARY\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n")
+    out.push_str(prompt)
+    out.push_str("\r\n--$MULTIPART_BOUNDARY\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"aspect_ratio\"\r\n\r\n16:9\r\n")
+    out.push_str("--$MULTIPART_BOUNDARY\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"output_format\"\r\n\r\njpeg\r\n")
+    out.push_str("--$MULTIPART_BOUNDARY--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Extracts base64 image bytes from Gemini Imagen JSON response:
+// `{"predictions": [{"bytesBase64Encoded": "..."}]}`.
+priv fn parse_gemini_image(body: [u8]) -> Vec<u8> fails { AppError } {
+    let root = std.json.Cursor.new(body)
+    let preds = root.field("predictions") catch {
+        std.json.Bad { .. } => {
+            fail app_error("Gemini returned success but no images were generated.")
+        }
+    }
+    let preds_mut = preds
+    let first_opt = preds_mut.next_elem() catch {
+        std.json.Bad { .. } => {
+            fail app_error("Gemini returned malformed predictions array.")
+        }
+    }
+    let .Some(first) = first_opt else {
+        fail app_error("Gemini returned success but no images were generated.")
+    }
+    let b64_field = first.field("bytesBase64Encoded") catch {
+        std.json.Bad { .. } => {
+            fail app_error("Gemini response missing bytesBase64Encoded field.")
+        }
+    }
+    let b64 = b64_field.as_str() catch {
+        std.json.Bad { .. } => {
+            fail app_error("Gemini bytesBase64Encoded field is not a string.")
+        }
+    }
+    std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch {
+        std.Malformed { .. } => {
+            fail app_error("Failed to decode base64 image bytes from Gemini response.")
+        }
+    }
+}
+
+// Extracts image bytes from OpenAI DALL-E JSON response:
+// supports `data[0].b64_json` directly, or returns an image URL if present.
+priv enum OpenAiPayload {
+    Bytes { data: Vec<u8> }
+    Url { url: str }
+}
+
+priv fn parse_openai_response(body: [u8]) -> OpenAiPayload fails { AppError } {
+    let root = std.json.Cursor.new(body)
+    let data = root.field("data") catch {
+        std.json.Bad { .. } => {
+            fail app_error("OpenAI returned success but no image data was found.")
+        }
+    }
+    let data_mut = data
+    let first_opt = data_mut.next_elem() catch {
+        std.json.Bad { .. } => {
+            fail app_error("OpenAI returned malformed data array.")
+        }
+    }
+    let .Some(first) = first_opt else {
+        fail app_error("OpenAI returned success but no images were generated.")
+    }
+    let b64_opt = first.opt_str("b64_json") catch {
+        std.json.Bad { .. } => .None
+    }
+    if (b64_opt is .Some(b64)) {
+        if (!b64.is_empty()) {
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch {
+                std.Malformed { .. } => {
+                    fail app_error("Failed to decode base64 image bytes from OpenAI response.")
+                }
+            }
+            return .Bytes { data: bytes }
+        }
+    }
+    let url_opt = first.opt_str("url") catch {
+        std.json.Bad { .. } => .None
+    }
+    if (url_opt is .Some(u)) {
+        if (!u.is_empty()) {
+            return .Url { url: u }
+        }
+    }
+    fail app_error("OpenAI returned success but no image URL or base64 data was found.")
+}
+
+// Converts response body bytes to a printable UTF-8 snippet (capped at 400 bytes).
+priv fn body_snippet(body: [u8]) -> str {
+    let limit = if (body.len() > 400) { 400 } else { body.len() }
+    let s = std.text.from_utf8_slice(body[0..limit]) catch {
+        std.Malformed { .. } => "(non-UTF-8 response body)"
+    }
+    s.trim().clone()
+}
+
+// Exponential backoff delay in seconds: `base_delay * 2^attempt`.
+priv fn backoff_seconds(base_delay: i64, attempt: u64) -> i64 {
+    let mult: i64 = 1
+    for _ in 0..attempt {
+        mult *= 2
+    }
+    base_delay * mult
+}
+
+// Executes an HTTP request and maps transport errors to `AppError`.
+priv fn send_request(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { AppError } {
+    http.Client.execute(req) catch {
+        e => {
+            fail app_error(e.describe())
+        }
+    }
+}
+
+priv fn generate_gemini(
+    api_key: str,
+    prompt: str,
+    output_path: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let max_retries: u64 = 5
+    let base_delay: i64 = 5
+    let payload = build_gemini_body(prompt)
+
+    for attempt in 0..max_retries {
+        let req = http.ClientRequest.post(GEMINI_ENDPOINT)
+            .with_header("x-goog-api-key", api_key) catch {
+                _ => { fail app_error("Invalid Gemini API key header.") }
+            }
+        let req = req.with_json_body(payload)
+        let resp = send_request(req)?
+        if (resp.status >= 200 && resp.status < 300) {
+            let img_bytes = parse_gemini_image(resp.body)?
+            std.sys.Fs.write(output_path, img_bytes) catch {
+                std.sys.IoError { .. } => { fail app_error("Failed to write image to '$output_path'.") }
+            }
+            std.sys.Clock.sleep(std.time.seconds(3))
+            return output_path.clone()
+        }
+        if (resp.status == 429 && attempt + 1 < max_retries) {
+            let sleep_s = backoff_seconds(base_delay, attempt)
+            std.sys.Stdio.eprintln("[Warning] Gemini rate limited. Retrying in ${sleep_s}s... (Attempt ${attempt + 1}/$max_retries)")
+            std.sys.Clock.sleep(std.time.seconds(sleep_s))
+            continue
+        }
+        fail app_error("Gemini API Error (Code: ${resp.status}): ${body_snippet(resp.body)}")
+    }
+    fail app_error("Gemini image generation exceeded maximum retries.")
+}
+
+priv fn generate_openai(
+    api_key: str,
+    prompt: str,
+    output_path: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let max_retries: u64 = 3
+    let base_delay: i64 = 5
+    let payload = build_openai_body(prompt)
+
+    for attempt in 0..max_retries {
+        let req = http.ClientRequest.post(OPENAI_ENDPOINT)
+            .with_bearer(api_key) catch {
+                _ => { fail app_error("Invalid OpenAI API key header.") }
+            }
+        let req = req.with_json_body(payload)
+        let resp = send_request(req)?
+        if (resp.status >= 200 && resp.status < 300) {
+            let img_bytes = match parse_openai_response(resp.body)? {
+                .Bytes { data } => data
+                .Url { url } => {
+                    let dl_resp = send_request(http.ClientRequest.get(url))?
+                    if (dl_resp.status < 200 || dl_resp.status >= 300) {
+                        fail app_error("Failed to download OpenAI image (Code: ${dl_resp.status}).")
+                    }
+                    dl_resp.body
+                }
+            }
+            std.sys.Fs.write(output_path, img_bytes) catch {
+                std.sys.IoError { .. } => { fail app_error("Failed to write image to '$output_path'.") }
+            }
+            std.sys.Clock.sleep(std.time.seconds(2))
+            return output_path.clone()
+        }
+        let snippet = std.text.ascii_lower_str(body_snippet(resp.body))
+        if ((resp.status == 429 || snippet.contains("rate")) && attempt + 1 < max_retries) {
+            let sleep_s = backoff_seconds(base_delay, attempt)
+            std.sys.Stdio.eprintln("[Warning] OpenAI rate limited. Retrying in ${sleep_s}s... (Attempt ${attempt + 1}/$max_retries)")
+            std.sys.Clock.sleep(std.time.seconds(sleep_s))
+            continue
+        }
+        fail app_error("OpenAI API Error (Code: ${resp.status}): ${body_snippet(resp.body)}")
+    }
+    fail app_error("OpenAI image generation exceeded maximum retries.")
+}
+
+priv fn generate_stability(
+    api_key: str,
+    prompt: str,
+    output_path: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let max_retries: u64 = 3
+    let base_delay: i64 = 5
+
+    for attempt in 0..max_retries {
+        let req = http.ClientRequest.post(STABILITY_ENDPOINT)
+            .with_bearer(api_key) catch {
+                _ => { fail app_error("Invalid Stability API key header.") }
+            }
+        let req = req.with_header("accept", "image/*") catch {
+            _ => { fail app_error("Invalid accept header.") }
+        }
+        let req = req.with_header("content-type", "multipart/form-data; boundary=$MULTIPART_BOUNDARY") catch {
+            _ => { fail app_error("Invalid content-type header.") }
+        }
+        let body = build_stability_body(prompt)
+        let req = req.with_bytes_body(move body)
+        let resp = send_request(req) catch {
+            AppError { message } => {
+                if (attempt + 1 < max_retries) {
+                    let sleep_s = backoff_seconds(base_delay, attempt)
+                    std.sys.Clock.sleep(std.time.seconds(sleep_s))
+                    continue
+                }
+                fail app_error("Failed to generate image via Stability AI: $message")
+            }
+        }
+        if (resp.status == 200) {
+            std.sys.Fs.write(output_path, resp.body) catch {
+                std.sys.IoError { .. } => { fail app_error("Failed to write image to '$output_path'.") }
+            }
+            return output_path.clone()
+        }
+        if (resp.status == 429 && attempt + 1 < max_retries) {
+            let sleep_s = backoff_seconds(base_delay, attempt)
+            std.sys.Stdio.eprintln("[Warning] Stability AI rate limited. Retrying in ${sleep_s}s... (Attempt ${attempt + 1}/$max_retries)")
+            std.sys.Clock.sleep(std.time.seconds(sleep_s))
+            continue
+        }
+        if (attempt + 1 < max_retries) {
+            let sleep_s = backoff_seconds(base_delay, attempt)
+            std.sys.Clock.sleep(std.time.seconds(sleep_s))
+            continue
+        }
+        fail app_error("Stability AI Error ${resp.status}: ${body_snippet(resp.body)}")
+    }
+    fail app_error("Stability AI image generation exceeded maximum retries.")
+}
+
+/// Generates a 16:9 widescreen cover image for `track_name` and writes it to `output_path`.
+pub fn generate_cover_image(
+    config: ImageGenConfig,
+    track_name: str,
+    output_path: str,
+    style_prefix: Option<str>,
+    style_suffix: Option<str>,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let prompt = build_prompt(track_name, style_prefix, style_suffix)
+    match config.provider {
+        .Gemini => generate_gemini(config.api_key, prompt, output_path)?
+        .OpenAi => generate_openai(config.api_key, prompt, output_path)?
+        .Stability => generate_stability(config.api_key, prompt, output_path)?
+    }
+}

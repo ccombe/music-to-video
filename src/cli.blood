@@ -1,0 +1,425 @@
+// CLI parsing, orchestration, and formatted terminal output.
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Returns the CLI usage/help text.
+pub fn usage_text() -> str {
+    """
+    Music to Video (MP4) Bulk Converter v$VERSION
+    Bulk MP3 to 1080p MP4 video converter using AI cover art and FFmpeg.
+
+    Usage:
+      music-to-video --input-dir <DIR> --output-dir <DIR> [OPTIONS]
+
+    Options:
+      -i, --input-dir <DIR>       Path to the directory containing MP3 files. (Required)
+      -o, --output-dir <DIR>      Path to the directory where output MP4 videos will be saved. (Required)
+          --ffmpeg-path <PATH>    Direct path to the ffmpeg executable.
+          --api-key <KEY>         API key for the selected image generation provider.
+          --provider <NAME>       AI image provider: auto, gemini, openai, stability. [default: auto]
+      -j, --parallel-jobs <1-16>  Number of parallel FFmpeg conversion tasks. [default: 4]
+          --style-prefix <TEXT>   Custom prompt prefix to style generated images.
+          --style-suffix <TEXT>   Custom prompt suffix to style generated images.
+          --skip-existing         Skip tracks if output MP4 already exists. [default: true]
+          --no-skip-existing      Re-generate and re-encode even if output MP4 exists.
+          --keep-images           Keep generated JPEG cover images in generated_images/. [default: true]
+          --no-keep-images        Delete generated JPEG cover images after encoding.
+      -V, --version               Print version and exit.
+      -h, --help                  Print this help message and exit.
+    """
+}
+
+priv fn parse_bool_flag(raw: str, flag: str) -> bool fails { AppError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "true" | "1" | "yes" => true
+        "false" | "0" | "no" => false
+        _ => {
+            fail app_error("Invalid boolean value '$raw' for $flag. Expected true or false.")
+        }
+    }
+}
+
+priv fn parse_parallel_jobs(raw: str) -> u64 fails { AppError } {
+    let n = std.num.parse_u64(raw.trim()) catch {
+        _ => {
+            fail app_error("Invalid value '$raw' for --parallel-jobs. Expected integer between $MIN_PARALLEL_JOBS and $MAX_PARALLEL_JOBS.")
+        }
+    }
+    if (n < MIN_PARALLEL_JOBS || n > MAX_PARALLEL_JOBS) {
+        fail app_error("--parallel-jobs must be between $MIN_PARALLEL_JOBS and $MAX_PARALLEL_JOBS (got $n).")
+    }
+    n
+}
+
+priv fn require_value(args: [str], idx: u64, flag: str) -> str fails { AppError } {
+    if (idx + 1 >= args.len()) {
+        fail app_error("Missing value for option $flag.")
+    }
+    args[idx + 1].clone()
+}
+
+/// Parses command-line arguments into `CliOptions`.
+pub fn parse_args(args: [str]) -> CliOptions fails { AppError } {
+    let input_dir = ""
+    let output_dir = ""
+    let ffmpeg_path: Option<str> = .None
+    let api_key: Option<str> = .None
+    let provider = "auto"
+    let parallel_jobs: u64 = DEFAULT_PARALLEL_JOBS
+    let style_prefix: Option<str> = .None
+    let style_suffix: Option<str> = .None
+    let skip_existing = true
+    let keep_images = true
+    let show_help = false
+    let show_version = false
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let arg = args[i]
+        if (arg == "-h" || arg == "--help") {
+            show_help = true
+            i += 1
+        } else if (arg == "-V" || arg == "--version") {
+            show_version = true
+            i += 1
+        } else if (arg == "-i" || arg == "--input-dir") {
+            input_dir = require_value(args, i, arg)?
+            i += 2
+        } else if (arg.starts_with("--input-dir=")) {
+            input_dir = arg[12..arg.len()].clone()
+            i += 1
+        } else if (arg == "-o" || arg == "--output-dir") {
+            output_dir = require_value(args, i, arg)?
+            i += 2
+        } else if (arg.starts_with("--output-dir=")) {
+            output_dir = arg[13..arg.len()].clone()
+            i += 1
+        } else if (arg == "--ffmpeg-path") {
+            ffmpeg_path = .Some(require_value(args, i, arg)?)
+            i += 2
+        } else if (arg.starts_with("--ffmpeg-path=")) {
+            ffmpeg_path = .Some(arg[14..arg.len()].clone())
+            i += 1
+        } else if (arg == "--api-key") {
+            api_key = .Some(require_value(args, i, arg)?)
+            i += 2
+        } else if (arg.starts_with("--api-key=")) {
+            api_key = .Some(arg[10..arg.len()].clone())
+            i += 1
+        } else if (arg == "--provider") {
+            provider = require_value(args, i, arg)?
+            i += 2
+        } else if (arg.starts_with("--provider=")) {
+            provider = arg[11..arg.len()].clone()
+            i += 1
+        } else if (arg == "-j" || arg == "--parallel-jobs") {
+            parallel_jobs = parse_parallel_jobs(require_value(args, i, arg)?)?
+            i += 2
+        } else if (arg.starts_with("--parallel-jobs=")) {
+            parallel_jobs = parse_parallel_jobs(arg[16..arg.len()].clone())?
+            i += 1
+        } else if (arg == "--style-prefix") {
+            style_prefix = .Some(require_value(args, i, arg)?)
+            i += 2
+        } else if (arg.starts_with("--style-prefix=")) {
+            style_prefix = .Some(arg[15..arg.len()].clone())
+            i += 1
+        } else if (arg == "--style-suffix") {
+            style_suffix = .Some(require_value(args, i, arg)?)
+            i += 2
+        } else if (arg.starts_with("--style-suffix=")) {
+            style_suffix = .Some(arg[15..arg.len()].clone())
+            i += 1
+        } else if (arg == "--skip-existing") {
+            skip_existing = true
+            i += 1
+        } else if (arg == "--no-skip-existing") {
+            skip_existing = false
+            i += 1
+        } else if (arg.starts_with("--skip-existing=")) {
+            skip_existing = parse_bool_flag(arg[16..arg.len()].clone(), "--skip-existing")?
+            i += 1
+        } else if (arg == "--keep-images") {
+            keep_images = true
+            i += 1
+        } else if (arg == "--no-keep-images") {
+            keep_images = false
+            i += 1
+        } else if (arg.starts_with("--keep-images=")) {
+            keep_images = parse_bool_flag(arg[14..arg.len()].clone(), "--keep-images")?
+            i += 1
+        } else {
+            fail app_error("Unknown option: '$arg'. Run with --help for usage.")
+        }
+    }
+
+    if (!show_help && !show_version) {
+        if (input_dir.is_empty()) {
+            fail app_error("Missing required option: --input-dir (-i).")
+        }
+        if (output_dir.is_empty()) {
+            fail app_error("Missing required option: --output-dir (-o).")
+        }
+        let lower_provider = std.text.ascii_lower_str(provider.trim())
+        if (lower_provider != "auto" && lower_provider != "gemini" && lower_provider != "openai" && lower_provider != "stability") {
+            fail app_error("Invalid --provider '$provider'. Expected auto, gemini, openai, or stability.")
+        }
+        provider = lower_provider
+    }
+
+    CliOptions {
+        input_dir: input_dir
+        output_dir: output_dir
+        ffmpeg_path: ffmpeg_path
+        api_key: api_key
+        provider: provider
+        parallel_jobs: parallel_jobs
+        style_prefix: style_prefix
+        style_suffix: style_suffix
+        skip_existing: skip_existing
+        keep_images: keep_images
+        show_help: show_help
+        show_version: show_version
+    }
+}
+
+priv fn find_result_for_audio(results: [ConversionResult], audio_path: str) -> Option<ConversionResult> {
+    for i in 0..results.len() {
+        if (results[i].audio == audio_path) {
+            return .Some(results[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cleanup_images_dir(images_subdir: str, tasks: [ConversionTask]) needs { std.sys.Fs } {
+    for i in 0..tasks.len() {
+        let p = tasks[i].image_path
+        if (std.sys.Fs.exists(p) ?? false) {
+            std.sys.Fs.remove(p) ?? ()
+        }
+    }
+    let remaining = std.sys.Fs.list(images_subdir) catch {
+        std.sys.IoError { .. } => { return () }
+    }
+    if (remaining.is_empty()) {
+        std.sys.Fs.remove(images_subdir) ?? ()
+    }
+}
+
+priv fn format_summary_row(track: str, status: str, details: str) -> str {
+    "  $track | $status | $details"
+}
+
+/// Runs the full bulk MP3-to-MP4 conversion pipeline and returns a process exit code.
+pub fn run_cli(
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client, ImageResizer, FfmpegRunner } {
+    let opts = parse_args(args) catch {
+        AppError { message } => {
+            print_err("Error: $message")
+            return 2
+        }
+    }
+    if (opts.show_help) {
+        print_line(usage_text())
+        return 0
+    }
+    if (opts.show_version) {
+        print_line("music-to-video $VERSION")
+        return 0
+    }
+
+    print_line("========================================")
+    print_line(" Music to Video (MP4) Bulk Converter")
+    print_line(" Powered by AI Cover Art and FFmpeg")
+    print_line("========================================")
+
+    let dotenv = load_dotenv_map(".env")
+
+    // 1. Resolve FFmpeg (CLI flag -> env -> .env -> PATH -> standard paths)
+    let ffmpeg_override: Option<str> = match opts.ffmpeg_path {
+        .Some(p) => .Some(p)
+        .None => dotenv.lookup("FFMPEG_PATH")
+    }
+    let ffmpeg_opt = find_ffmpeg(ffmpeg_override)
+    let .Some(ffmpeg_exe) = ffmpeg_opt else {
+        print_err("Error: FFmpeg executable not found. Please install FFmpeg or specify its path using --ffmpeg-path or set FFMPEG_PATH in your .env file.")
+        print_err("Download FFmpeg: https://ffmpeg.org/download.html")
+        return 1
+    }
+    print_line("[OK] Found FFmpeg: $ffmpeg_exe")
+
+    // 2. Setup directories
+    let input_path = std.path.normalize(opts.input_dir)
+    let output_path = std.path.normalize(opts.output_dir)
+    let images_subdir = std.path.join(output_path, "generated_images")
+
+    let input_exists = std.sys.Fs.exists(input_path) ?? false
+    if (!input_exists) {
+        print_err("Error: Input directory does not exist: '$input_path'")
+        return 1
+    }
+    std.sys.Fs.make_dir_all(output_path) catch {
+        std.sys.IoError { .. } => {
+            print_err("Error: Failed to create output directory: '$output_path'")
+            return 1
+        }
+    }
+    std.sys.Fs.make_dir_all(images_subdir) catch {
+        std.sys.IoError { .. } => {
+            print_err("Error: Failed to create images directory: '$images_subdir'")
+            return 1
+        }
+    }
+
+    // 3. Scan for MP3 files
+    let entries = std.sys.Fs.list(input_path) catch {
+        std.sys.IoError { .. } => {
+            print_err("Error: Failed to list input directory: '$input_path'")
+            return 1
+        }
+    }
+    let audio_files: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if (entry.kind == .File && is_mp3_file(entry.name)) {
+            audio_files.push(entry.name.clone())
+        }
+    }
+    audio_files.sort()
+
+    if (audio_files.is_empty()) {
+        print_line("Warning: No MP3 files found in '$input_path'.")
+        return 0
+    }
+    print_line("[OK] Found ${audio_files.len()} MP3 files in input directory.")
+
+    // 4. Resolve image generator config
+    let gen_config = resolve_image_config(opts.provider, opts.api_key, dotenv) catch {
+        AppError { message } => {
+            print_err("Error: $message")
+            print_err("Please configure GEMINI_API_KEY, OPENAI_API_KEY, or STABILITY_API_KEY in your .env file or pass it via --api-key.")
+            return 1
+        }
+    }
+    print_line("[OK] Image provider: ${gen_config.provider.name()}")
+
+    // 5. Step 1: Generate widescreen cover images sequentially
+    let tasks_to_convert: Vec<ConversionTask> = []
+    let skipped_audios: Vec<str> = []
+    let total_files = audio_files.len()
+
+    print_line("\nStep 1: Generating High Quality Widescreen Cover Images...")
+    for i in 0..total_files {
+        let audio_file = audio_files[i]
+        let audio_full_path = std.path.join(input_path, audio_file)
+        let (base_name, _ext) = split_ext(audio_file)
+        let output_video_path = std.path.join(output_path, "$base_name.mp4")
+        let cover_image_path = std.path.join(images_subdir, "$base_name.jpg")
+
+        if (opts.skip_existing && (std.sys.Fs.exists(output_video_path) ?? false)) {
+            print_line("  [${i + 1}/$total_files] Skipping (Exists): $audio_file")
+            skipped_audios.push(audio_full_path)
+            continue
+        }
+
+        let prompt_name = clean_filename_to_prompt(audio_file)
+        print_line("  [${i + 1}/$total_files] Image for: $audio_file")
+
+        if (!(std.sys.Fs.exists(cover_image_path) ?? false)) {
+            let gen_res = try generate_cover_image(
+                gen_config,
+                prompt_name,
+                cover_image_path,
+                opts.style_prefix,
+                opts.style_suffix,
+            )
+            if (gen_res is .Err(err)) {
+                print_err("[ERROR] Image generation failed for '$audio_file': ${err.message}")
+                continue
+            }
+        }
+
+        tasks_to_convert.push(ConversionTask {
+            audio_path: audio_full_path
+            image_path: cover_image_path
+            output_path: output_video_path
+        })
+    }
+
+    if (!skipped_audios.is_empty()) {
+        print_line("[INFO] Skipped ${skipped_audios.len()} tracks because their output videos already exist.")
+    }
+
+    if (tasks_to_convert.is_empty()) {
+        print_line("[OK] All videos are already up to date. Nothing to convert.")
+        if (!opts.keep_images) {
+            cleanup_images_dir(images_subdir, [])
+        }
+        return 0
+    }
+
+    // 6. Step 2: Encode videos in parallel
+    print_line("\nStep 2: Encoding Videos in Parallel (${opts.parallel_jobs} workers)...")
+    let conv_done: u64 = 0
+    let conv_total = tasks_to_convert.len()
+    let results = convert_tracks_in_parallel(ffmpeg_exe, tasks_to_convert, opts.parallel_jobs) { res =>
+        conv_done += 1
+        let name = basename(res.audio)
+        if (res.success) {
+            print_line("  [$conv_done/$conv_total] Finished: $name")
+        } else {
+            print_line("  [$conv_done/$conv_total] Failed: $name")
+        }
+    }
+
+    // 7. Summary report
+    print_line("\n=== Processing Summary ===")
+    print_line("  Track Name | Status | Details")
+    print_line("  ------------------------------------------------")
+
+    let success_count: u64 = 0
+    let failure_count: u64 = 0
+
+    for i in 0..audio_files.len() {
+        let audio_file = audio_files[i]
+        let audio_full_path = std.path.join(input_path, audio_file)
+        if (skipped_audios.contains(audio_full_path)) {
+            print_line(format_summary_row(audio_file, "SKIPPED", "Output video already exists"))
+            success_count += 1
+            continue
+        }
+        match find_result_for_audio(results, audio_full_path) {
+            .Some(res) => {
+                if (res.success) {
+                    print_line(format_summary_row(audio_file, "SUCCESS", "Saved to ${basename(res.output)}"))
+                    success_count += 1
+                } else {
+                    print_line(format_summary_row(audio_file, "FAILED", res.error))
+                    failure_count += 1
+                }
+            }
+            .None => {
+                print_line(format_summary_row(audio_file, "FAILED", "Image generation failed or skipped during processing"))
+                failure_count += 1
+            }
+        }
+    }
+
+    // 8. Optional cleanup of generated JPEG cover images
+    if (!opts.keep_images) {
+        print_line("Cleaning up generated JPEG images as requested...")
+        cleanup_images_dir(images_subdir, tasks_to_convert)
+    }
+
+    print_line("\nDone! Success: $success_count, Failed: $failure_count")
+    if (failure_count > 0) { 1 } else { 0 }
+}
