@@ -1,0 +1,19 @@
+// Binary entry point for music-to-video.
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.Client.Live,
+        LiveImageResizer,
+        LiveFfmpegRunner,
+    } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

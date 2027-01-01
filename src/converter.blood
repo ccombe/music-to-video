@@ -1,0 +1,184 @@
+// Image resizing (pure Blood `image` crate) and FFmpeg conversion (parallel via `std.tasks`).
+
+/// Result of running FFmpeg with an explicit argument list.
+@derive(Eq, Show)
+pub struct ExecResult {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Service seam for executing FFmpeg so unit tests can verify arguments without spawning a process.
+pub shareable service FfmpegRunner {
+    fn run(ffmpeg_path: str, args: Vec<str>) -> ExecResult fails { AppError }
+}
+
+/// Live FFmpeg runner backed by `std.sys.Process`.
+pub layer LiveFfmpegRunner: FfmpegRunner needs { std.sys.Process } {
+    fn run(ffmpeg_path: str, args: Vec<str>) -> ExecResult fails { AppError } {
+        let cmd = std.sys.command(ffmpeg_path)
+        for i in 0..args.len() {
+            std.sys.arg(mut cmd, args[i])
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => {
+                fail app_error("Failed to execute FFmpeg: $ffmpeg_path")
+            }
+        }
+        let code = match out.status {
+            .Code { code } => code.to_i32()
+            .Signal { number } => 128 + number.to_i32()
+            .Unknown => -1
+        }
+        ExecResult {
+            exit_code: code
+            stdout: out.stdout
+            stderr: out.stderr
+        }
+    }
+}
+
+/// Builds the exact FFmpeg argument list for lossless audio stream copy + 1080p still-image H.264 MP4.
+pub fn build_ffmpeg_args(audio_path: str, image_path: str, output_path: str) -> Vec<str> {
+    [
+        "-y",
+        "-loop",
+        "1",
+        "-framerate",
+        "1",
+        "-i",
+        image_path.clone(),
+        "-i",
+        audio_path.clone(),
+        "-c:v",
+        "libx264",
+        "-tune",
+        "stillimage",
+        "-c:a",
+        "copy",
+        "-shortest",
+        "-pix_fmt",
+        "yuv420p",
+        output_path.clone(),
+    ]
+}
+
+/// Resizes the JPEG at `image_path` to exactly 1920x1080 if its dimensions differ.
+/// Uses Blood's pure `image` package (no Python/Pillow dependency).
+pub fn resize_to_1080p(image_path: str) needs { std.sys.Fs } fails { AppError } {
+    let raw = std.sys.Fs.read(image_path) catch {
+        std.sys.IoError { .. } => {
+            fail app_error("Failed to read image for resizing: $image_path")
+        }
+    }
+    let caps = image.Caps { max_pixels: DEFAULT_IMAGE_MAX_PIXELS }
+    let img = image.decode(raw, caps) catch {
+        _ => {
+            fail app_error("Failed to decode image for resizing: $image_path")
+        }
+    }
+    if (img.w == TARGET_WIDTH && img.h == TARGET_HEIGHT) {
+        return ()
+    }
+    let resized = image.resize(img, TARGET_WIDTH, TARGET_HEIGHT) catch {
+        _ => {
+            fail app_error("Failed to resize image to 1920x1080: $image_path")
+        }
+    }
+    let encoded = image.jpeg_encode(resized, JPEG_QUALITY) catch {
+        _ => {
+            fail app_error("Failed to encode resized 1080p JPEG: $image_path")
+        }
+    }
+    std.sys.Fs.write(image_path, encoded) catch {
+        std.sys.IoError { .. } => {
+            fail app_error("Failed to write resized image: $image_path")
+        }
+    }
+}
+
+/// Service seam for resizing cover images to 1080p so unit tests can isolate FFmpeg/CLI orchestration.
+pub shareable service ImageResizer {
+    fn ensure_1080p(image_path: str) fails { AppError }
+}
+
+/// Live image resizer backed by Blood's pure `image` package.
+pub layer LiveImageResizer: ImageResizer needs { std.sys.Fs } {
+    fn ensure_1080p(image_path: str) fails { AppError } {
+        resize_to_1080p(image_path)?
+    }
+}
+
+/// Converts a single audio track and cover image into a 1080p MP4 video with lossless audio copy.
+pub fn convert_single_track(
+    ffmpeg_path: str,
+    task: ConversionTask,
+) -> ConversionResult needs { ImageResizer, FfmpegRunner } {
+    let resize_res = try ImageResizer.ensure_1080p(task.image_path)
+    if (resize_res is .Err(err)) {
+        return ConversionResult {
+            audio: task.audio_path.clone()
+            success: false
+            output: ""
+            error: "Image resizing failed: ${err.message}"
+        }
+    }
+
+    let args = build_ffmpeg_args(task.audio_path, task.image_path, task.output_path)
+    let run_res = try FfmpegRunner.run(ffmpeg_path, args)
+    match run_res {
+        .Ok(exec) => {
+            if (exec.exit_code == 0) {
+                ConversionResult {
+                    audio: task.audio_path.clone()
+                    success: true
+                    output: task.output_path.clone()
+                    error: ""
+                }
+            } else {
+                let err_detail = if (!exec.stderr.trim().is_empty()) {
+                    exec.stderr.trim().clone()
+                } else if (!exec.stdout.trim().is_empty()) {
+                    exec.stdout.trim().clone()
+                } else {
+                    "Unknown FFmpeg error"
+                }
+                ConversionResult {
+                    audio: task.audio_path.clone()
+                    success: false
+                    output: ""
+                    error: "FFmpeg error: $err_detail"
+                }
+            }
+        }
+        .Err(err) => {
+            ConversionResult {
+                audio: task.audio_path.clone()
+                success: false
+                output: ""
+                error: "Failed to execute FFmpeg: ${err.message}"
+            }
+        }
+    }
+}
+
+/// Executes multiple conversion tasks concurrently bounded by `max_workers` using `std.tasks`.
+pub fn convert_tracks_in_parallel(
+    ffmpeg_path: str,
+    tasks: Vec<ConversionTask>,
+    max_workers: u64,
+    on_complete: ConversionResult -> (),
+) -> Vec<ConversionResult> needs { std.tasks.Tasks, ImageResizer, FfmpegRunner } {
+    if (tasks.is_empty()) {
+        return []
+    }
+    let workers = if (max_workers == 0) { 1 } else { max_workers }
+    let n = tasks.len()
+    let results = std.tasks.for_n_bounded(n, workers) { idx =>
+        convert_single_track(ffmpeg_path, tasks[idx])
+    }
+    for i in 0..results.len() {
+        on_complete(results[i])
+    }
+    results
+}

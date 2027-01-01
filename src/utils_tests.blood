@@ -1,0 +1,65 @@
+// Unit tests for utils module (mirrors tests/test_utils.py).
+
+test "clean_filename_to_prompt handles common MP3 filenames" {
+    assert(clean_filename_to_prompt("01 - Song Title.mp3") == "Song Title")
+    assert(clean_filename_to_prompt("10_another_song_title.mp3") == "another song title")
+    assert(clean_filename_to_prompt("01. Track Name [Official Audio].mp3") == "Track Name")
+    assert(clean_filename_to_prompt("Track Name (Lyrics Video).MP3") == "Track Name")
+    assert(clean_filename_to_prompt("Song-with-hyphens.mp3") == "Song with hyphens")
+    assert(clean_filename_to_prompt("12345_Untitled.mp3") == "Untitled")
+    assert(clean_filename_to_prompt("   [Tag] Clean Track.mp3") == "Clean Track")
+    assert(clean_filename_to_prompt(".mp3") == "abstract music visualization")
+    assert(clean_filename_to_prompt("2026-06-Back on the saddle.mp3") == "Back on the saddle")
+    assert(clean_filename_to_prompt("2026_06_14_01_Back on the saddle.mp3") == "Back on the saddle")
+    assert(clean_filename_to_prompt("12 - 2026-06 - Back on the saddle.mp3") == "Back on the saddle")
+}
+
+test "is_mp3_file is case-insensitive" {
+    assert(is_mp3_file("track.mp3"))
+    assert(is_mp3_file("TRACK.MP3"))
+    assert(is_mp3_file("a.Mp3"))
+    assert(!is_mp3_file("track.wav"))
+    assert(!is_mp3_file("mp3"))
+}
+
+test "find_ffmpeg discovers custom path in MemFs" {
+    let env = std.sys.EnvMap.from([("PATH", "")]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/my/custom") ?? ()
+        std.sys.Fs.write("/my/custom/ffmpeg", []) ?? ()
+        let found = find_ffmpeg(.Some("/my/custom/ffmpeg"))
+        assert(found == .Some("/my/custom/ffmpeg"))
+    }
+}
+
+test "find_ffmpeg reads FFMPEG_PATH from environment" {
+    let env = std.sys.EnvMap.from([("FFMPEG_PATH", "/opt/bin/ffmpeg"), ("PATH", "")]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/opt/bin") ?? ()
+        std.sys.Fs.write("/opt/bin/ffmpeg", []) ?? ()
+        let found = find_ffmpeg(.None)
+        assert(found == .Some("/opt/bin/ffmpeg"))
+    }
+}
+
+test "find_ffmpeg finds ffmpeg in PATH" {
+    let env = std.sys.EnvMap.from([("PATH", "/usr/local/bin:/custom/bin")]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/custom/bin") ?? ()
+        std.sys.Fs.write("/custom/bin/ffmpeg", []) ?? ()
+        let found = find_ffmpeg(.None)
+        assert(found == .Some("/custom/bin/ffmpeg"))
+    }
+}
+
+test "load_dotenv_map parses dotenv file and ignores missing" {
+    provide { std.sys.MemFs } {
+        let missing = load_dotenv_map("/nonexistent/.env")
+        assert(missing.len() == 0)
+        std.sys.Fs.make_dir_all("/app") ?? ()
+        std.sys.Fs.write("/app/.env", std.bytes.of_str("GEMINI_API_KEY=abc123\n# comment\nFFMPEG_PATH=/usr/bin/ffmpeg\n")) ?? ()
+        let m = load_dotenv_map("/app/.env")
+        assert(m.lookup("GEMINI_API_KEY") == .Some("abc123"))
+        assert(m.lookup("FFMPEG_PATH") == .Some("/usr/bin/ffmpeg"))
+    }
+}

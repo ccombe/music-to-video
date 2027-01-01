@@ -1,0 +1,21 @@
+/// Bulk MP3 to 1080p MP4 video converter using AI cover art and FFmpeg.
+Package {
+    name: "music_to_video"
+    version: "0.1.0"
+    entry: "main"
+    src: "src"
+    toolchain: "0.0.30"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

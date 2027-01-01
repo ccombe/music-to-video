@@ -1,5 +1,0 @@
-google-genai>=0.1.1
-click>=8.1.7
-rich>=13.7.0
-pillow>=10.2.0
-python-dotenv>=1.0.1

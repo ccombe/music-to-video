@@ -1,0 +1,368 @@
+// Utilities for FFmpeg discovery, filename-to-prompt cleaning, and dotenv loading.
+
+// Returns true if the byte is an ASCII decimal digit.
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+// Returns true if the byte is a filename separator treated as whitespace when cleaning prompts.
+priv fn is_prompt_sep(b: u8) -> bool {
+    b == 95 || b == 45 || b == 46
+}
+
+// Returns true if the byte is ASCII whitespace.
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+// Returns true if the byte is a path separator (`/` or `\`).
+priv fn is_path_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+// Splits a path into (stem, ext) similar to Python's os.path.splitext.
+pub fn split_ext(path: str) -> (str, str) {
+    let n = path.len()
+    let mut_last_sep: i64 = -1
+    let mut_last_dot: i64 = -1
+    for i in 0..n {
+        let b = path.byte(i)
+        if (is_path_sep(b)) {
+            mut_last_sep = i.to_i64()
+        } else if (b == 46) {
+            mut_last_dot = i.to_i64()
+        }
+    }
+    if (mut_last_dot <= mut_last_sep) {
+        return (path.clone(), "")
+    }
+    let dot = mut_last_dot.to_u64()
+    let base_start = if (mut_last_sep >= 0) {
+        (mut_last_sep + 1).to_u64()
+    } else {
+        0
+    }
+    // Leading dots on the basename (e.g. ".mp3" or "..hidden") are handled like os.path.splitext:
+    // if everything before dot is dots, treat the whole thing as stem.
+    let all_dots = true
+    for i in base_start..dot {
+        if (path.byte(i) != 46) {
+            all_dots = false
+        }
+    }
+    if (dot == base_start || all_dots) {
+        // Note: Python os.path.splitext(".mp3") returns (".mp3", ""),
+        // which then has "." replaced by " " -> "mp3" -> fallback.
+        return (path.clone(), "")
+    }
+    (path[0..dot].clone(), path[dot..n].clone())
+}
+
+// Returns the basename (last path component) of a path.
+pub fn basename(path: str) -> str {
+    let n = path.len()
+    let last_sep: i64 = -1
+    for i in 0..n {
+        if (is_path_sep(path.byte(i))) {
+            last_sep = i.to_i64()
+        }
+    }
+    if (last_sep < 0) {
+        return path.clone()
+    }
+    path[(last_sep + 1).to_u64()..n].clone()
+}
+
+// Removes all matched `[...]` or `(...)` spans (non-nested, matching regex `\[[^\]]*\]` / `\([^)]*\)`).
+priv fn strip_delimited(s: str, open: u8, close: u8) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while (i < n) {
+        if (s.byte(i) == open) {
+            let j = i + 1
+            let found = false
+            while (j < n) {
+                if (s.byte(j) == close) {
+                    found = true
+                    i = j + 1
+                    break
+                }
+                j += 1
+            }
+            if (!found) {
+                out.push_byte(s.byte(i))
+                i += 1
+            }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? s.clone()
+}
+
+// If `s` starts with `^\d{4}[\-_]\d{2}([\-_]\d{2})?[\s\.\-_]*`, returns the byte index after it.
+priv fn leading_date_end(s: str) -> u64 {
+    let n = s.len()
+    if (n < 7) {
+        return 0
+    }
+    for i in 0..4 {
+        if (!is_ascii_digit(s.byte(i))) {
+            return 0
+        }
+    }
+    let sep1 = s.byte(4)
+    if (sep1 != 45 && sep1 != 95) {
+        return 0
+    }
+    if (!is_ascii_digit(s.byte(5)) || !is_ascii_digit(s.byte(6))) {
+        return 0
+    }
+    let pos: u64 = 7
+    if (pos + 3 <= n) {
+        let sep2 = s.byte(pos)
+        if ((sep2 == 45 || sep2 == 95) && is_ascii_digit(s.byte(pos + 1)) && is_ascii_digit(s.byte(pos + 2))) {
+            pos += 3
+        }
+    }
+    while (pos < n && (is_space(s.byte(pos)) || is_prompt_sep(s.byte(pos)))) {
+        pos += 1
+    }
+    pos
+}
+
+// If `s` starts with `^\d+[\s\.\-_]*`, returns the byte index after it.
+priv fn leading_digits_end(s: str) -> u64 {
+    let n = s.len()
+    let pos: u64 = 0
+    while (pos < n && is_ascii_digit(s.byte(pos))) {
+        pos += 1
+    }
+    if (pos == 0) {
+        return 0
+    }
+    while (pos < n && (is_space(s.byte(pos)) || is_prompt_sep(s.byte(pos)))) {
+        pos += 1
+    }
+    pos
+}
+
+// Replaces `_`, `-`, `.` with spaces, collapses runs of whitespace to single spaces, and trims.
+priv fn normalize_prompt_spaces(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pending_space = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if (is_space(b) || is_prompt_sep(b)) {
+            if (!out.is_empty()) {
+                pending_space = true
+            }
+        } else {
+            if (pending_space) {
+                out.push_byte(32)
+                pending_space = false
+            }
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? s.trim().clone()
+}
+
+/// Cleans an MP3 filename to extract an image generation prompt.
+/// Strips extension, `[...]`/`(...)` tags, recursive leading dates and track numbers,
+/// replaces separators with spaces, and collapses whitespace.
+pub fn clean_filename_to_prompt(filename: str) -> str {
+    let (stem, _ext) = split_ext(filename)
+    let s1 = strip_delimited(stem, 91, 93)
+    let s2 = strip_delimited(s1, 40, 41)
+    let cur = s2
+    loop {
+        let date_end = leading_date_end(cur)
+        if (date_end > 0) {
+            cur = cur[date_end..cur.len()].clone()
+            continue
+        }
+        let digit_end = leading_digits_end(cur)
+        if (digit_end > 0) {
+            cur = cur[digit_end..cur.len()].clone()
+            continue
+        }
+        break
+    }
+    let cleaned = normalize_prompt_spaces(cur)
+    if (cleaned.is_empty() || std.text.eq_ignore_ascii_case(cleaned, "mp3")) {
+        return FALLBACK_PROMPT.clone()
+    }
+    cleaned
+}
+
+// Returns true if `path` contains a directory separator.
+priv fn has_path_sep(path: str) -> bool {
+    for i in 0..path.len() {
+        if (is_path_sep(path.byte(i))) {
+            return true
+        }
+    }
+    false
+}
+
+// Returns true if `path` is an existing file according to `std.sys.Fs`.
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// Resolves a relative path against cwd when possible, matching os.path.abspath behavior.
+priv fn resolve_abs(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let trimmed = path.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let resolved = std.sys.Fs.resolve(trimmed) catch {
+        std.sys.IoError { .. } => {
+            if (trimmed.starts_with("/")) {
+                return std.path.normalize(trimmed)
+            }
+            if (std.sys.Env.var("PWD") is .Some(pwd)) {
+                return std.path.normalize(std.path.join(pwd, trimmed))
+            }
+            return std.path.normalize(trimmed)
+        }
+    }
+    resolved
+}
+
+// Searches `PATH` for an executable matching `cmd` (or checks `cmd` directly if it has a path separator).
+pub fn which_executable(cmd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if (cmd.is_empty()) {
+        return .None
+    }
+    if (has_path_sep(cmd)) {
+        if (file_exists(cmd)) {
+            return .Some(resolve_abs(cmd))
+        }
+        return .None
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    if (path_var.is_empty()) {
+        return .None
+    }
+    let parts = path_var.split(":")
+    for i in 0..parts.len() {
+        let dir = parts[i]
+        if (dir.is_empty()) {
+            continue
+        }
+        let candidate = std.path.join(dir, cmd)
+        if (file_exists(candidate)) {
+            return .Some(resolve_abs(candidate))
+        }
+    }
+    .None
+}
+
+// Standard fallback locations for ffmpeg across Linux, macOS, and Windows.
+priv fn standard_ffmpeg_paths() -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = [
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/snap/bin/ffmpeg",
+        "/opt/homebrew/bin/ffmpeg",
+        "/opt/local/bin/ffmpeg",
+        r"C:\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files\DownloadHelper CoApp\ffmpeg.exe",
+    ]
+    if (std.sys.Env.var("LOCALAPPDATA") is .Some(local_appdata)) {
+        if (!local_appdata.is_empty()) {
+            paths.push(std.path.join(local_appdata, r"Programs\ffmpeg\bin\ffmpeg.exe"))
+            paths.push(std.path.join(local_appdata, r"scoop\apps\ffmpeg\current\bin\ffmpeg.exe"))
+        }
+    }
+    paths
+}
+
+/// Locates the `ffmpeg` executable:
+/// 1. `custom_path` if provided
+/// 2. `FFMPEG_PATH` environment variable (or `.env`)
+/// 3. `ffmpeg` on `PATH`
+/// 4. Standard OS installation paths
+pub fn find_ffmpeg(custom_path: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if (custom_path is .Some(cp)) {
+        if (!cp.is_empty()) {
+            if (which_executable(cp) is .Some(found)) {
+                return .Some(found)
+            }
+            if (file_exists(cp)) {
+                return .Some(resolve_abs(cp))
+            }
+        }
+    }
+    if (std.sys.Env.var("FFMPEG_PATH") is .Some(env_path)) {
+        if (!env_path.is_empty()) {
+            if (which_executable(env_path) is .Some(found)) {
+                return .Some(found)
+            }
+            if (file_exists(env_path)) {
+                return .Some(resolve_abs(env_path))
+            }
+        }
+    }
+    if (which_executable("ffmpeg") is .Some(found)) {
+        return .Some(found)
+    }
+    let candidates = standard_ffmpeg_paths()
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if (file_exists(p)) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Loads key/value pairs from an optional `.env` file using Blood's `config.dotenv`.
+/// Returns an empty map if the file does not exist or cannot be parsed.
+pub fn load_dotenv_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { return out }
+        std.Malformed { .. } => { return out }
+    }
+    let entries = config.dotenv.parse(text, path) catch {
+        config.Error { .. } => { return out }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.insert(e.key.clone(), e.value.clone())
+    }
+    out
+}
+
+/// Looks up a setting from process environment first, falling back to `.env` values.
+pub fn get_setting(key: str, dotenv: Map<str, str>) -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var(key) is .Some(v)) {
+        if (!v.is_empty()) {
+            return .Some(v)
+        }
+    }
+    if (dotenv.get_view(key) is .Some(v)) {
+        let owned = v.to_owned()
+        if (!owned.is_empty()) {
+            return .Some(owned)
+        }
+    }
+    .None
+}
+
+/// Returns true if the filename ends with `.mp3` (case-insensitive).
+pub fn is_mp3_file(name: str) -> bool {
+    let n = name.len()
+    if (n < 4) {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(name[(n - 4)..n].clone(), ".mp3")
+}
